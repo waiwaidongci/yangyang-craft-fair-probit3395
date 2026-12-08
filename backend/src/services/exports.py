@@ -2,10 +2,11 @@ import csv
 import io
 
 from src.database import pool
+from src.domain import roster as roster_domain
 from src.domain.contract import PRIMARY_OUTPUT, RESOURCE
 from src.enums import Verdict
 from src.errors import Problem
-from src.models import reviews, runs
+from src.models import datasets, reviews, runs
 
 
 def publication(run_id):
@@ -14,6 +15,7 @@ def publication(run_id):
         if run is None:
             raise Problem(404, "run_missing", "Run was not found.")
         review = reviews.retrieve(conn, run_id)
+        dataset = datasets.retrieve(conn, run["dataset_id"])
     if review is None or review["verdict"] != Verdict.APPROVE:
         raise Problem(409, "release_not_approved", "Publication requires reviewer approval.")
     return {
@@ -25,6 +27,9 @@ def publication(run_id):
         "diagnostics": run["report"]["diagnostics"],
         "artifact": run["report"]["artifact"],
         "review": review,
+        # Source observations give the roster planner the true work-order
+        # unload minutes; the /release HTTP route strips this internal join.
+        "observation_rows": dataset["rows"] if dataset is not None else None,
     }
 
 
@@ -118,4 +123,10 @@ def grouped_view(run_id, mode, limit, offset, selecting, group):
         view = {**template, **view_metadata(release, len(rows), offset), "items": items}
     view.update(group_by=GROUP_FIELD, group_totals=groups, quantity_field=QUANTITY_FIELD,
                 selected_group=group)
+    # 卸货班临时保留档候补名单：按原始把握排序，按工作单真实卸货分钟核算
+    # 90 分钟 / 6 人硬约束（与分页、mode 过滤无关）。
+    roster_records = roster_domain.enrich_unload_minutes(
+        release["artifact"]["records"], release.get("observation_rows"))
+    view["roster"] = roster_domain.select_roster(roster_records)
+    view["roster_entry"] = "stand-backfill-roster"
     return view

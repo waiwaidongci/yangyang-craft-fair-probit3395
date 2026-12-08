@@ -1,13 +1,14 @@
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import Response
 
 from src.enums import Role
 from src.principal import current_user, require
 from src.schemas.reviews import ReviewInput, ReviewItem
-from src.services import exports, reviews
+from src.schemas.rosters import RosterIssueInput
+from src.services import exports, reviews, rosters
 
 
 router = APIRouter(prefix="/runs/{run_id}", tags=["Review and handoff"])
@@ -25,7 +26,11 @@ def submit_review(run_id: UUID, data: ReviewInput, user=Depends(require(Role.REV
 
 @router.get("/release")
 def release(run_id: UUID, _user=Depends(current_user)):
-    return exports.publication(run_id)
+    payload = exports.publication(run_id)
+    # Internal join used by the roster planner; the published manifest keeps
+    # its original shape (the observation batch is tracked by dataset SHA).
+    payload.pop("observation_rows", None)
+    return payload
 
 
 @router.get("/release.csv", response_class=Response)
@@ -49,3 +54,61 @@ def workflow_view(
 ):
     """Select a page from the approved business handoff."""
     return exports.grouped_view(run_id, mode, limit, offset, fields, group)
+
+
+def _issue_roster(run_id: UUID, data: RosterIssueInput | None, user: dict):
+    payload = data or RosterIssueInput()
+    return rosters.issue(run_id, payload, user["id"])
+
+
+@router.post("/release/stand-backfill-roster", status_code=200)
+def issue_roster_entry(
+    run_id: UUID,
+    data: RosterIssueInput | None = None,
+    user=Depends(current_user),
+):
+    """Issue (or idempotently retry) the unloading-shift waitlist via the
+    original roster entry URL. The first issue freezes the selected people;
+    repeated calls never swap the issued members."""
+    return _issue_roster(run_id, data, user)
+
+
+@router.post("/release/stand-backfill-roster/issue", status_code=200)
+def issue_roster(
+    run_id: UUID,
+    data: RosterIssueInput | None = None,
+    user=Depends(current_user),
+):
+    """Explicit issue action under the same original entry prefix."""
+    return _issue_roster(run_id, data, user)
+
+
+@router.post("/release/stand-backfill-roster/late", status_code=200)
+def add_late_roster_records(
+    run_id: UUID,
+    payload: Any = Body(default=None),
+    user=Depends(current_user),
+):
+    """Register late-arriving work orders.
+
+    Accepts ``{"records": [...]}`` (also ``late_records``/``rows``) or a bare
+    JSON list of work orders. They are ranked by raw confidence and only
+    admitted into the still unoccupied minutes/slots; issued people are never
+    replaced.
+    """
+    if isinstance(payload, list):
+        records = payload
+    elif isinstance(payload, dict):
+        records = payload.get("records") or payload.get("late_records") or payload.get("rows") or []
+    else:
+        records = []
+    return rosters.add_late(run_id, records, user["id"])
+
+
+@router.get("/release/stand-backfill-roster/readback")
+def roster_readback(
+    run_id: UUID,
+    _user=Depends(current_user),
+):
+    """Verify selected people, raw confidence, reserved minutes and remaining."""
+    return rosters.readback(run_id)

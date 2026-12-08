@@ -72,6 +72,20 @@ curl --fail http://127.0.0.1:18279/api/auth/login \
 按 `queue` 返回分组数量和复核数，可把 `group_totals` 中的键传给 `group` 取得组内分页。各组同时汇总 `hold_unload_minutes`。
 响应包含原始观测批次 SHA-256，便于下游追踪。
 
+## 卸货班临时保留档候补名单
+
+卸货班使用 90 分钟、最多 6 人的临时保留档。候补名单不另开入口，仍由上面的 `stand-backfill-roster` 原入口承载：响应在既有分页与分组视图之外新增 `roster` 块，核心规则在 `backend/src/domain/roster.py`（纯标准库，可脱离数据库直接测试）。
+
+- **排序以原始把握为准**：按发布产物的 `standby_probability` 原始连续值降序（同值按 `id` 升序）。工作单上的阈值化展示位（是否叫号的 1/0）不参与排序，也不会把两人不同的把握压成相同值。回读每位入选人的 `confidence` / `standby_probability` 均为入选当时的原始值。
+- **容量硬约束**：每人占用按工作单卸货分钟计（优先取源观测的 `unload_minutes`，发布产物未带时回退 `hold_unload_minutes`）；贪心按把握顺序装入，`reserved_minutes ≤ 90` 且 `member_count ≤ 6`。装不下的高位候选进入 `waitlist` 并给出原因（`remaining_minutes`、`headcount_full`、`exceeds_block_minutes` 等），后面更短的候选仍会尝试填入余量。
+- **回读字段**：`roster.members`（含 `id`、`position`、`confidence`、`minutes`/`reserved_minutes`、`origin`）、`selected_ids`、`reserved_minutes`、`remaining_minutes`、`member_count`、`remaining_slots`，以及 `remaining = {"minutes", "people"}`。
+- **发出即冻结**：`POST /api/runs/{id}/release/stand-backfill-roster`（或同前缀 `/issue`）按当前发布产物生成并持久化冻结快照（迁移 `003_unload_rosters.sql` 的 `unload_rosters` 表）。重复调用是重试，返回同一份已发名单，**不换已发人**；重算产生的新运行属于新 `run_id`，不影响本单。
+- **晚到记录只进未占用时段**：`POST /api/runs/{id}/release/stand-backfill-roster/late`，请求体 `{"records": [{...工作单...}]}`（也接受 `late_records` / `rows` 键）。晚到记录按原始把握排序后只填入发出后剩余的分钟与名额；任何晚到记录都不替换、不改写已发人，同 `id` 的迟到/重试（即使把握或分钟已变）只登记忽略。装不进余量的晚到候选进入 `late_waitlist`。
+- **回读核对**：`GET /api/runs/{id}/release/stand-backfill-roster/readback` 返回冻结名单、晚到准入、每人原始把握与保留分钟、合计与剩余及事件流水。名单发出前调用晚到接口返回 `409 roster_not_issued`；运行未审批返回 `409 release_not_approved`。
+- **性能**：180 条观测、30 条待叫（`fixture.sample_rows()` 的固定规模）下，从已评分的 30 条记录生成回读在本机毫秒级完成，接口端到端（含一次数据库读取）远低于 3 秒预算。
+
+本地在 `backend/` 执行 `python -m pytest -q tests` 运行测试；`src/domain/roster.py` 的规则测试不依赖 PostgreSQL 与 Redis。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -88,7 +102,7 @@ curl --fail http://127.0.0.1:18279/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
+- `backend/src/domain/` 定义观测、算法、复核门槛、样本和卸货班候补名单规则（`roster.py`：90 分钟/6 人选型、发出冻结、晚到准入与回读）。
 - `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
